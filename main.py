@@ -1,5 +1,4 @@
 import os
-from bisect import bisect_right
 
 _mask_cache = {}
 
@@ -8,8 +7,18 @@ def _masks(fields, width):
     key = (fields << 7) | width
     got = _mask_cache.get(key)
     if got is None:
-        ones = ((1 << (fields * width)) - 1) // ((1 << width) - 1)
-        got = (ones, ones << (width - 1), (1 << (fields * width)) - 1)
+        total = fields * width
+        full = (1 << total) - 1
+        if total > 4096:
+            ones = 1
+            block = width
+            while block < total:
+                ones |= ones << block
+                block *= 2
+            ones &= full
+        else:
+            ones = full // ((1 << width) - 1)
+        got = (ones, ones << (width - 1), full)
         _mask_cache[key] = got
     return got
 
@@ -24,6 +33,9 @@ def _capacity_dp(items, cap, total_value):
             width,
             (min(total_value, bound)
              + max(value for _, value in items)).bit_length() + 1)
+        # Light items first: the packed integer grows gradually, so the
+        # early transitions run on shorter big ints.
+        items = sorted(items)
     ones, high, full = _masks(cap + 1, width)
     half = width - 1
     dp = 0
@@ -72,6 +84,8 @@ def _value_dp(items, cap, total_value):
     ones, high, full = _masks(bound + 1, width)
     half = width - 1
     dp = bias * ones + cap + 1
+    if len(items) >= 40:
+        items = sorted(items, key=lambda item: item[1])
     for weight, value in items:
         if value > bound:
             continue
@@ -83,71 +97,68 @@ def _value_dp(items, cap, total_value):
     return (feasible.bit_length() - 1) // width if feasible else 0
 
 
-def _pareto_limited(items, cap, limit=4096):
-    weights = [0]
-    values = [0]
+def _pareto_limited(items, cap, limit=1200):
+    # Frontier as packed ints (weight << shift | value): merging the
+    # frontier with its shifted copy is one C-level sort per item.
+    total = sum(value for _, value in items)
+    shift = total.bit_length()
+    value_mask = (1 << shift) - 1
+    cap_packed = (cap + 1) << shift
+    front = [0]
     for weight, value in items:
-        merged_w = []
-        merged_v = []
-        i = j = 0
+        delta = (weight << shift) | value
+        merged = front + [x + delta for x in front if x + delta < cap_packed]
+        merged.sort()
+        new = []
         best = -1
-        size = len(weights)
-        while i < size or j < size:
-            if j >= size or (i < size and weights[i] < weights[j] + weight):
-                w = weights[i]
-                v = values[i]
-                i += 1
-            elif i >= size or weights[j] + weight < weights[i]:
-                w = weights[j] + weight
-                v = values[j] + value
-                j += 1
-                if w > cap:
-                    continue
-            else:
-                w = weights[i]
-                v = values[i] if values[i] >= values[j] + value \
-                    else values[j] + value
-                i += 1
-                j += 1
-            if v > best:
-                merged_w.append(w)
-                merged_v.append(v)
-                best = v
-                if len(merged_w) > limit:
+        for x in merged:
+            val = x & value_mask
+            if val > best:
+                new.append(x)
+                best = val
+                if len(new) > limit:
                     return None
-        weights, values = merged_w, merged_v
-    return values[-1]
+        front = new
+    return front[-1] & value_mask
 
 
 def _meet_in_middle(items, cap, total_value):
     shift = total_value.bit_length()
     value_mask = (1 << shift) - 1
     split = len(items) // 2
+    limit = (cap + 1) << shift
 
-    def subsets(part):
+    def frontier(part):
         packed = [0]
         for weight, value in part:
             delta = (weight << shift) | value
             packed += [old + delta for old in packed]
-        return packed
+        packed.sort()
+        weights = []
+        values = []
+        best = -1
+        for x in packed:
+            if x >= limit:
+                break
+            val = x & value_mask
+            if val > best:
+                weights.append(x >> shift)
+                values.append(val)
+                best = val
+        return weights, values
 
-    limit = (cap + 1) << shift
-    right = sorted(x for x in subsets(items[split:]) if x < limit)
-    right_weights = [x >> shift for x in right]
-    right_best = []
+    left_w, left_v = frontier(items[:split])
+    right_w, right_v = frontier(items[split:])
     best = 0
-    for x in right:
-        value = x & value_mask
-        if value > best:
-            best = value
-        right_best.append(best)
-
-    left = subsets(items[:split])
-    return max(
-        (x & value_mask)
-        + right_best[bisect_right(right_weights, cap - (x >> shift)) - 1]
-        for x in left if x < limit
-    )
+    j = len(right_w) - 1
+    for i in range(len(left_w)):
+        room = cap - left_w[i]
+        while right_w[j] > room:
+            j -= 1
+        total = left_v[i] + right_v[j]
+        if total > best:
+            best = total
+    return best
 
 
 def _solve_case(n, cap, weights, values):
@@ -173,11 +184,11 @@ def _solve_case(n, cap, weights, values):
         return sum(values) if min(values) >= 0 else sum(
             v for v in values if v > 0)
 
-    base = 0
-    if 0 in weights:
-        base = sum(v for w, v in zip(weights, values) if w == 0 and v > 0)
-
     if cap <= 128 and n > 1000:
+        base = 0
+        if 0 in weights:
+            base = sum(v for w, v in zip(weights, values)
+                       if w == 0 and v > 0)
         buckets = [[] for _ in range(cap + 1)]
         usable_weight = 0
         usable_value = 0
@@ -202,26 +213,36 @@ def _solve_case(n, cap, weights, values):
         return base + _capacity_dp(
             items, cap, sum(value for _, value in items))
 
-    items = [(w, v) for w, v in zip(weights, values)
-             if 0 < w <= cap and v > 0]
+    items = []
+    append = items.append
+    total_weight = 0
+    total_value = 0
+    max_weight = 0
+    base = 0
+    for w, v in zip(weights, values):
+        if 0 < w <= cap and v > 0:
+            append((w, v))
+            total_weight += w
+            total_value += v
+            if w > max_weight:
+                max_weight = w
+        elif w == 0 and v > 0:
+            base += v
     if not items:
         return base
-    item_weights, item_values = zip(*items)
-    total_weight = sum(item_weights)
-    total_value = sum(item_values)
     if total_weight <= cap:
         return base + total_value
 
     count = len(items)
     cap_width = total_value.bit_length() + 1
-    value_width = (cap + 1 + max(item_weights)).bit_length() + 1
+    value_width = (cap + 1 + max_weight).bit_length() + 1
     cap_cost = count * (cap + 1) * cap_width
     value_cost = count * (total_value + 1) * value_width
     mitm_cost = (1 << (count // 2 + 1)) * 32 if count <= 40 else None
 
     if mitm_cost is not None and mitm_cost <= cap_cost \
             and mitm_cost <= value_cost:
-        answer = _pareto_limited(items, cap)
+        answer = _pareto_limited(items, cap, 2048 if count <= 26 else 1200)
         if answer is None:
             answer = _meet_in_middle(items, cap, total_value)
     elif cap_cost <= value_cost:
@@ -244,10 +265,33 @@ def main():
                 n = numbers[pos]
                 cap = numbers[pos + 1]
                 pos += 2
-                weights = numbers[pos:pos + 2 * n:2]
-                values = numbers[pos + 1:pos + 2 * n:2]
-                pos += 2 * n
-                answers.append(str(_solve_case(n, cap, weights, values)))
+                end = pos + 2 * n
+                if n <= 16 and cap <= 128:
+                    # Flat small-case path: no slice copies, no zip, one
+                    # pass over the raw numbers to collect usable items.
+                    items = []
+                    total_weight = 0
+                    total_value = 0
+                    base = 0
+                    for i in range(pos, end, 2):
+                        weight = numbers[i]
+                        value = numbers[i + 1]
+                        if 0 < weight <= cap and value > 0:
+                            items.append((weight, value))
+                            total_weight += weight
+                            total_value += value
+                        elif weight == 0 and value > 0:
+                            base += value
+                    if not items or total_weight <= cap:
+                        answers.append(str(base + total_value))
+                    else:
+                        answers.append(str(
+                            base + _capacity_dp(items, cap, total_value)))
+                else:
+                    weights = numbers[pos:end:2]
+                    values = numbers[pos + 1:end:2]
+                    answers.append(str(_solve_case(n, cap, weights, values)))
+                pos = end
         with open("/output/" + name[:-3] + ".out", "w") as handle:
             handle.write("\n".join(answers))
             if answers:
