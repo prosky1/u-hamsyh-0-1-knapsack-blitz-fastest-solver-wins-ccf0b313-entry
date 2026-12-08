@@ -23,9 +23,138 @@ def _masks(fields, width):
     return got
 
 
+def _packed_capacity(items, cap, width):
+    ones, high, full = _masks(cap + 1, width)
+    half = width - 1
+    dp = 0
+    for weight, value in items:
+        cand = ((dp + value * ones) << (weight * width)) & full
+        ge = ((cand | high) - dp) & high
+        mask = ge | (ge - (ge >> half))
+        dp = dp ^ ((dp ^ cand) & mask)
+    return (dp >> (cap * width)) & ((1 << width) - 1)
+
+
+def _packed_value(items, cap, bound, bias):
+    width = (cap + 1 + bias).bit_length() + 1
+    ones, high, full = _masks(bound + 1, width)
+    half = width - 1
+    dp = bias * ones + cap + 1
+    for weight, value in items:
+        if value > bound:
+            continue
+        cand = ((dp - weight * ones) << (value * width)) & full
+        ge = ((cand | high) - dp) & high
+        mask = ge | (ge - (ge >> half))
+        dp = dp ^ ((dp ^ cand) & mask)
+    feasible = ((dp | high) - (bias + 1) * ones) & high
+    return (feasible.bit_length() - 1) // width if feasible else 0
+
+
+def _core_solve(items, cap, total_value):
+    # Exact reduced-cost core: lambda = vb/wb (break item), R_i = v_i*wb -
+    # vb*w_i.  Feasible S: wb*value(S) = vb*weight(S) + sum R_i <=
+    # vb*cap + sum_{R_i>0} R_i =: U, so value <= U/wb.  With feasible LB
+    # (greedy/best single) and gap = U - LB*wb, excluding R_i >= gap or
+    # including R_i <= -gap caps value at LB; hence any better solution
+    # fixes those items in/out and only the core |R_i| < gap is free:
+    # answer = max(LB, fixed-in + exact core optimum in leftover cap).
+    # Integer-exact; float ratio order affects only core size.  None =
+    # core not clearly cheaper than full DP, caller keeps original path.
+    ordered = sorted(items, key=lambda item: item[1] / item[0], reverse=True)
+    room = cap
+    frac_room = cap
+    greedy = 0
+    max_value = 0
+    wb = vb = None
+    for weight, value in ordered:
+        if value > max_value:
+            max_value = value
+        if weight <= room:
+            room -= weight
+            greedy += value
+        if wb is None:
+            if weight <= frac_room:
+                frac_room -= weight
+            else:
+                wb, vb = weight, value
+    if wb is None:
+        return total_value
+    lb = greedy if greedy >= max_value else max_value
+    reduced = [value * wb - vb * weight for weight, value in items]
+    upper = vb * cap
+    for gain in reduced:
+        if gain > 0:
+            upper += gain
+    gap = upper - lb * wb
+    if gap <= 0 or upper // wb == lb:
+        return lb
+    core = []
+    append = core.append
+    fixed_weight = 0
+    fixed_value = 0
+    for (weight, value), gain in zip(items, reduced):
+        if gain >= gap:
+            fixed_weight += weight
+            fixed_value += value
+        elif gain > -gap:
+            append((weight, value))
+    if fixed_weight > cap:
+        return lb
+    room = cap - fixed_weight
+    # Core value still available under the Lagrangian bound.
+    bound = upper // wb - fixed_value
+    if bound <= 0 or not core or room == 0:
+        return lb if lb >= fixed_value else fixed_value
+    if max(w for w, _ in core) > room:
+        core = [(w, v) for w, v in core if w <= room]
+        if not core:
+            return lb if lb >= fixed_value else fixed_value
+    core_weight = sum(w for w, _ in core)
+    core_value = sum(v for _, v in core)
+    core_max_weight = max(w for w, _ in core)
+    core_max_value = max(v for _, v in core)
+    if core_weight <= room:
+        total = fixed_value + core_value
+        return lb if lb >= total else total
+    if bound > core_value:
+        bound = core_value
+    count = len(items)
+    core_count = len(core)
+    cap_width = (bound + core_max_value).bit_length() + 1
+    cap_cost = core_count * (room + 1) * cap_width
+    value_cost = core_count * (bound + 1) * \
+        ((room + 1 + core_max_weight).bit_length() + 1)
+    mitm_cost = (1 << (core_count // 2 + 1)) * 4096 \
+        if core_count <= 34 else None
+    best = cap_cost if cap_cost <= value_cost else value_cost
+    if mitm_cost is not None and mitm_cost < best:
+        best = mitm_cost
+    original = count * min(
+        (cap + 1) * (total_value.bit_length() + 1),
+        (total_value + 1) * ((2 * cap + 1).bit_length() + 1))
+    if best * 2 >= original:
+        return None
+    if mitm_cost is not None and mitm_cost == best:
+        answer = _meet_in_middle(core, room, core_value)
+    elif cap_cost <= value_cost:
+        if core_count >= 40:
+            core = sorted(core)
+        answer = _packed_capacity(core, room, cap_width)
+    else:
+        if core_count >= 40:
+            core = sorted(core, key=lambda item: item[1])
+        answer = _packed_value(core, room, bound, core_max_weight)
+    total = fixed_value + answer
+    return lb if lb >= total else total
+
+
 def _capacity_dp(items, cap, total_value):
     width = total_value.bit_length() + 1
     if len(items) >= 40:
+        answer = _core_solve(items, cap, total_value)
+        if answer is not None:
+            return answer
         bound, greedy = _bound_and_greedy(items, cap)
         if bound == greedy:
             return greedy
@@ -36,15 +165,7 @@ def _capacity_dp(items, cap, total_value):
         # Light items first: the packed integer grows gradually, so the
         # early transitions run on shorter big ints.
         items = sorted(items)
-    ones, high, full = _masks(cap + 1, width)
-    half = width - 1
-    dp = 0
-    for weight, value in items:
-        cand = ((dp + value * ones) << (weight * width)) & full
-        ge = ((cand | high) - dp) & high
-        mask = ge | (ge - (ge >> half))
-        dp = dp ^ ((dp ^ cand) & mask)
-    return (dp >> (cap * width)) & ((1 << width) - 1)
+    return _packed_capacity(items, cap, width)
 
 
 def _bound_and_greedy(items, cap):
@@ -74,27 +195,19 @@ def _bound_and_greedy(items, cap):
 
 def _value_dp(items, cap, total_value):
     bound = total_value
-    if total_value > 400 and len(items) >= 40:
-        bound, greedy = _bound_and_greedy(items, cap)
-        if bound == greedy:
-            return greedy
-        bound = min(bound, total_value)
+    if len(items) >= 40:
+        answer = _core_solve(items, cap, total_value)
+        if answer is not None:
+            return answer
+        if total_value > 400:
+            bound, greedy = _bound_and_greedy(items, cap)
+            if bound == greedy:
+                return greedy
+            bound = min(bound, total_value)
     bias = max(weight for weight, _ in items)
-    width = (cap + 1 + bias).bit_length() + 1
-    ones, high, full = _masks(bound + 1, width)
-    half = width - 1
-    dp = bias * ones + cap + 1
     if len(items) >= 40:
         items = sorted(items, key=lambda item: item[1])
-    for weight, value in items:
-        if value > bound:
-            continue
-        cand = ((dp - weight * ones) << (value * width)) & full
-        ge = ((cand | high) - dp) & high
-        mask = ge | (ge - (ge >> half))
-        dp = dp ^ ((dp ^ cand) & mask)
-    feasible = ((dp | high) - (bias + 1) * ones) & high
-    return (feasible.bit_length() - 1) // width if feasible else 0
+    return _packed_value(items, cap, bound, bias)
 
 
 def _pareto_limited(items, cap, limit=1200):
